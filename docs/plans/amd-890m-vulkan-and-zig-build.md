@@ -368,3 +368,7 @@ Not verified (no run on the target machine, and no Zig was installed where this 
 - The udev rule, the systemd unit and the sysfs behavior after suspend.
 - Any Zig API detail. No `build.zig` is included for this reason.
 - Whether an MTP speedup exists on this bandwidth-limited iGPU.
+
+## Related
+
+- [MCP server for delegating tasks to this machine](../mcp-server.md): lets Claude, Grok and other frontier models send coding tasks to the local `llama-server` configured above.
