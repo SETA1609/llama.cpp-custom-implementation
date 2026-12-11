@@ -14,6 +14,7 @@ Everything below was checked against this fork at commit `f7c9e79` (see "What wa
 | Item | Value |
 | --- | --- |
 | Machine | Geekom A9 Max 2026 |
+| OS | Omarchy (Arch Linux based) |
 | CPU | Ryzen AI 9 HX 470 (Zen 5, AVX-512 capable) |
 | iGPU | Radeon 890M, RDNA 3.5, `gfx1150` |
 | RAM | 32 GB dual-channel DDR5-5600, UMA (CPU and iGPU share it) |
@@ -30,9 +31,9 @@ Notes that shape every decision below:
 ## 2. Build: Vulkan, not ROCm
 
 ```bash
-# Debian/Ubuntu names. Other distros: see docs/build.md, section Vulkan.
-sudo apt-get install build-essential cmake ninja-build git \
-    libvulkan-dev glslc spirv-headers mesa-vulkan-drivers vulkan-tools
+# Omarchy (Arch-based), pacman package names. glslc is in shaderc, RADV is vulkan-radeon.
+sudo pacman -S --needed base-devel cmake ninja git \
+    vulkan-headers vulkan-icd-loader shaderc spirv-headers vulkan-radeon vulkan-tools
 
 cmake -B build -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
@@ -44,7 +45,7 @@ Prerequisites, all from `ggml/src/ggml-vulkan/CMakeLists.txt`:
 
 - `glslc` (found with `find_package(Vulkan COMPONENTS glslc REQUIRED)`). It compiles the 170 compute shaders in `ggml/src/ggml-vulkan/vulkan-shaders/`.
 - SPIRV-Headers (`find_package(SPIRV-Headers CONFIG REQUIRED)`). They are not always pulled in by the Vulkan dev package.
-- A Vulkan loader and a driver. Use Mesa RADV (`mesa-vulkan-drivers`). Keep Mesa current, because RDNA 3.5 support and Vulkan compute performance improve with each release.
+- A Vulkan loader and a driver. Use Mesa RADV (`vulkan-radeon` on Arch). Do not install `amdvlk` next to it, because two AMD Vulkan drivers make device selection unclear. Keep Mesa current (`sudo pacman -Syu`), because RDNA 3.5 support and Vulkan compute performance improve with each release.
 
 CPU flags: `GGML_NATIVE` defaults to ON for native builds (`ggml/CMakeLists.txt`), so Zen 5 features such as AVX-512 are picked up by the compiler for the CPU backend. Do not add `-DGGML_AVX512=ON` by hand unless you turn `GGML_NATIVE` off.
 
