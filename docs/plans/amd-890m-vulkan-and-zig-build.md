@@ -51,7 +51,8 @@ CPU flags: `GGML_NATIVE` defaults to ON for native builds (`ggml/CMakeLists.txt`
 
 Why Vulkan and not ROCm/HIP for this machine:
 
-- `gfx1150` is an APU target. It is not on the official ROCm support list as far as I know, so HIP would need unsupported overrides such as `HSA_OVERRIDE_GFX_VERSION`. This is not verified on this machine. Check the current ROCm support matrix before relying on it.
+- Reports from other AMD iGPU and dGPU users in 2026 show Vulkan (RADV) ahead of ROCm for llama.cpp in most tests, including Qwen3.6-35B-A3B on Strix Halo (Phoronix Lemonade tests, NixOS Discourse thread). ROCm sometimes wins prompt processing. No published 890M numbers for this model were found.
+- ROCm for `gfx1150` is no longer only possible with overrides: AMD's Lemonade project publishes nightly llama.cpp ROCm 7 builds for `gfx1150` with the runtime bundled (`lemonade-sdk/llamacpp-rocm`), and the AUR has `rocm-gfx1150-bin`. So a ROCm comparison needs a download, not a build. See "Optional: Vulkan vs ROCm A/B" below.
 - Vulkan needs no vendor SDK, only Mesa. RADV is a mature, open driver for RDNA 3 and 3.5.
 - The Vulkan backend in this fork has RDNA 3 specific tuning paths (`AMD_RDNA3` in `ggml/src/ggml-vulkan/ggml-vulkan.cpp`) and a UMA code path (`device->uma`) for integrated GPUs. The architecture is detected from device features and has no separate RDNA 3.5 entry, so the 890M is expected to use the RDNA 3 path (not confirmed by a run).
 - One Vulkan build is not tied to one GPU generation, which helps the Zig plan in section 6.
@@ -65,6 +66,22 @@ Useful runtime variables seen in the Vulkan backend source:
 | `GGML_VK_MEMORY_LOGGER=1` | Log allocations, useful for the UMA memory budget |
 | `GGML_VK_PREFER_HOST_MEMORY=1` | Prefer host-visible memory over device-local |
 | `GGML_VK_ALLOW_SYSMEM_FALLBACK=1` | Allow fallback to system memory on non-UMA paths |
+
+Mesa variable to test (from the upstream Vulkan performance thread, `ggml-org/llama.cpp` discussion #10879): `RADV_PERFTEST=nogttspill`. It is reported to fix performance problems on RADV. Measure it with `llama-bench` before keeping it.
+
+### Kernel: Linux 7.4 or newer (AMD IOMMU PerfOpt)
+
+Linux 7.4 adds AMD IOMMU Performance Optimization ("PerfOpt"). The GPU skips the IOMMU when it reads system memory directly. The `amdgpu` driver turns it on by default for integrated GPUs. Phoronix measured up to about 18 to 23 percent more llama.cpp throughput on Radeon iGPUs, with Strix Point among the tested systems. On this machine, where token generation is limited by memory access, this is likely the largest single gain in the plan.
+
+- Check the kernel: `uname -r`. Arch, and so Omarchy, ships new stable kernels soon after release. Linux 7.4 is expected around the end of 2026.
+- A/B test: boot once with `amdgpu.iommu_perfopt=0` on the kernel command line and compare `llama-bench` results with the default.
+- Run every benchmark in this plan on the same kernel. Note the kernel version next to each result.
+
+### Optional: Vulkan vs ROCm A/B
+
+1. Download the newest `gfx1150` Ubuntu build from `lemonade-sdk/llamacpp-rocm` releases into its own directory (it bundles the ROCm runtime; it is built for Ubuntu, so check that it starts on Arch).
+2. Run the same `llama-bench` command with both builds: `-m <model> -ngl 99 -fa on -p 512 -n 128 -lm none`, plus a long-context row (for example `-d 16384`). The Lemonade build follows upstream, so check `llama-bench --help` for its exact load-mode and flash-attention syntax, because other users report that the ROCm lead at empty context can shrink or turn around at long context.
+3. Keep Vulkan unless ROCm is clearly faster for both prompt processing and generation at the context sizes used.
 
 ## 3. Runtime defaults
 
@@ -113,6 +130,7 @@ I did not run this on the target machine, so treat "all 40 layers fit and run at
 1. `-ngl 99 -c 32768`, read the load log and `GGML_VK_MEMORY_LOGGER=1` output.
 2. Compare a smaller BIOS carve-out (for example 4 to 8 GB) with the current 16 GB. On UMA the OS needs RAM too: 22 GB of weights plus 16 GB reserved is more than 32 GB in total. This is also not measured. Check what the Linux kernel allows for the shared heap size (`amdgpu` module parameter for GTT size) before changing it.
 3. If memory is still short, keep some experts on the CPU: `--n-cpu-moe 10`, raise N until it loads. On UMA both sides read the same RAM, so the gain is only from fitting, not from locality.
+4. Test loading without mmap. This fork has no `--no-mmap` or `--mlock` flags; it uses `-lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>` in `common/arg.cpp` and `llama-bench` (default `auto`, which means mmap). Compare `-lm mmap` with `-lm none`. Strix Halo testers recommend turning mmap off on these unified-memory APUs. Without mmap the weights are read once into memory instead of being mapped from the file, which changes how the page cache and zram (section 4b) behave. Compare load time, tokens per second and `free -h`.
 
 ### Ready-to-copy commands
 
@@ -251,7 +269,7 @@ How to measure, on the target machine:
 
 Not tested on the target machine. Whether Omarchy enables zram or zswap by default is not checked here.
 
-`--mlock` keeps the model pages in RAM so they are never dropped. With a 16 GB carve-out and 22 GB of weights this can fail or squeeze everything else, so test it only after zram, and measure the same way.
+Test `-lm none` (section 3, step 4) together with zram: without mmap the weights are not page cache, so the "kernel drops weight pages" case above does not apply. `-lm mlock` (or `-lm mmap+mlock`) keeps the model pages in RAM so they are never swapped or compressed. With a 16 GB carve-out and 22 GB of weights this can fail or squeeze everything else, so test it only after zram, and measure the same way.
 
 ## 5. Optional: speculative decoding for Qwen3.6-35B-A3B
 
@@ -409,6 +427,7 @@ CMake remains the supported and tested path in every phase. The Zig path is expe
 - C++ standard library and ABI. Zig builds C++ with its bundled libc++, while CMake uses the system libstdc++. Mixing both in one process is not a goal. Parity CI compares behavior, not binary layout.
 - CMake features with no direct Zig equivalent: install and package config files, `GGML_CPU_ALL_VARIANTS`, macOS and Windows specifics, the other backends (CUDA, HIP, Metal, SYCL and so on). They are out of scope. Only the Linux x86_64 CPU and Vulkan backends are targeted.
 - The web UI for `llama-server` is embedded through CMake logic (`tools/server/CMakeLists.txt`, `ui/`). If it cannot be reproduced cleanly, phase 4 may build the server from pre-generated assets or leave the server on CMake.
+- Nobody has done the Vulkan part before. Earlier Zig builds of llama.cpp exist but cover the CPU only: upstream shipped a `build.zig` for Zig 0.11 that was later removed, and `Deins/llama.cpp.zig` (Zig 0.14.x, llama.cpp as a git submodule) marks only the CPU backend as supported. No project was found that builds `ggml-vulkan` and its shaders with Zig. Use those projects as references for phase 2, and treat phase 3 as the highest-risk phase: time-box it, and stop the migration there if the shader pipeline cannot match CMake.
 - Compile time. Zig has a fast cache, but the first full build of `llama` and the 170 shaders will not be faster than Ninja by default. Do not use speed as the argument for the migration. The arguments are one tool, a hermetic compiler, and easy cross builds.
 
 ## 8. What was verified
@@ -426,16 +445,22 @@ Checked on the web (2026-12-11):
 - Model layout from `Qwen/Qwen3.6-35B-A3B` `config.json`.
 - Upstream MTP PR #22673, `ggml-org/Qwen3.6-35B-A3B-MTP-GGUF` and Unsloth's MTP guide.
 - Latest stable Zig release (0.17.1) from the Zig download index.
+- Vulkan vs ROCm reports: Phoronix "AMD ROCm vs. Vulkan Performance For Lemonade" (October 2026), NixOS Discourse "How to Llama on AMD Strix Halo?", `ggml-org/llama.cpp` discussions #10879 and #15021.
+- `gfx1150` ROCm builds: `lemonade-sdk/llamacpp-rocm` (nightly, ROCm 7 bundled), AUR `rocm-gfx1150-bin`.
+- Linux 7.4 AMD IOMMU PerfOpt: Phoronix "AMD Boosting AI/LLM Performance For Radeon iGPUs As Much As 18~23% With Linux 7.4".
+- Existing Zig builds: upstream `build.zig` (removed), `Deins/llama.cpp.zig`.
+- `ik_llama.cpp` was checked and is not used: it targets CPU and hybrid CPU/GPU inference, and its README says not to use Unsloth quants with `_XL` in the name, which is the quant used here.
 
 Not verified (no run on the target machine, and no Zig was installed where this was written):
 
 - Any build, run, speed or memory result on the Geekom A9 Max.
 - Whether all layers run on the iGPU at 22 GB of weights with a 16 GB carve-out.
-- The ROCm support status of `gfx1150`.
+- Whether the Lemonade `gfx1150` ROCm build runs on Omarchy, and how it compares to Vulkan on the 890M.
+- The PerfOpt gain on the 890M, and `RADV_PERFTEST=nogttspill` on this machine.
 - The udev rule, the systemd unit and the sysfs behavior after suspend.
 - Any Zig API detail. No `build.zig` is included for this reason.
 - Whether an MTP speedup exists on this bandwidth-limited iGPU.
 
 ## Related
 
-- [MCP server for delegating tasks to this machine](../mcp-server.md): lets Claude, Grok and other frontier models send coding tasks to the local `llama-server` configured above.
+- [Go MCP server plan](mcp-server-go.md): lets local coding agents (Claude Code, Grok Build, Cursor, Antigravity) send coding tasks to the local `llama-server` configured above.

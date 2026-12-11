@@ -79,6 +79,21 @@ The bridge has no shell, file or network tools. The local model only returns tex
 
 Each bridge process has its own semaphore (`LLAMA_MCP_MAX_CONCURRENCY`, default 2). With four clients open, up to 8 requests can be sent at once. `llama-server` queues anything beyond its `-np 2` slots, so this is safe. A global limit across processes is not needed now. Phase 4 can show queue state from `GET /slots` in progress messages if waiting is confusing.
 
+### D8. Reuse the prompt cache
+
+Prompt processing is the slow part on the 890M, so the bridge keeps the start of every prompt the same, so `llama-server` can reuse the cached prefix:
+
+- The default system prompt and the server instructions are constants. Nothing variable (time, request id, client name) goes into them.
+- Messages keep a fixed order: the constant system prompt first, then the variable task, context and files. When an agent sends the same files again, it should send them in the same order, so the shared part stays a prefix.
+- `cache_prompt` stays at its default (`true`). The bridge does not set `id_slot`. `llama-server` already sends a request to the slot whose cached prompt matches best (`--slot-prompt-similarity`, `common/arg.cpp`).
+- Phase 3 measures it: the second of two calls with the same files should show a large `cache` count in `prompt_progress` and a lower prompt time in `timings`.
+
+Other delegation servers report the same idea (one estimates 30 to 50 percent less prompt processing from a shared system prompt prefix). That number is their estimate, not a measurement here.
+
+### D9. A self-check command
+
+`llama-mcp-server --check` runs outside MCP and prints, for a human: the config in use, whether `llama-server` answers `/health`, the model from `/v1/models`, the slot count from `/props` or `/slots`, and one short test completion with its speed. It exits non-zero on any failure. An MCP server starts even when its backend is missing and only fails at the first tool call, which is hard to see from inside a client. Run `--check` after install and whenever a client shows errors.
+
 ## 4. Repository layout
 
 All new, under one directory. No existing file is changed apart from doc links.
@@ -95,6 +110,7 @@ tools/mcp-server-go/
     internal/tools/            MCP tool definitions and handlers
     internal/llama/fake/       fake llama-server for tests (httptest)
 docs/mcp-server.md             user guide (phase 4)
+docs/examples/CLAUDE.delegation.md  example delegation rules for agents (phase 4)
 scripts/amd-890m/install-mcp.sh  build and install the binary (phase 4)
 ```
 
@@ -167,6 +183,15 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ~/.local/bin/llama-mcp-serv
 
 Arch's `go` package follows the latest Go release. `go.mod` sets the minimum `go` version, which is enough for one binary.
 
+### Tell the agents when to delegate
+
+Agents do not use a tool well unless they are told when to. Phase 4 adds `docs/examples/CLAUDE.delegation.md`, a short block to copy into a project's or the global `CLAUDE.md` (Claude Code), and the same text for the other clients' rule files (`AGENTS.md`, Cursor rules, Antigravity rules). Content:
+
+- Delegate to `llama-local` `delegate_task`: boilerplate, tests from a clear spec, docstrings and comments, small refactors with the full file attached, summaries of logs or long files.
+- Do not delegate: design decisions, security-relevant code, anything that needs files the agent did not attach, or work where a wrong answer is expensive.
+- Always attach every needed file in `files`. Set `thinking: false` for short mechanical tasks.
+- Review the result before using it. Never run delegated code without reading it.
+
 ### Client configs (phase 4 puts these in docs/mcp-server.md)
 
 | Client | Where | Timeout to raise |
@@ -193,6 +218,10 @@ Unit tests (`go test ./...`, no model, no GPU):
 
 Protocol test: start the built binary as a subprocess and run `initialize`, `tools/list` and `tools/call` over stdio with the SDK's client (`mcp.CommandTransport`), with and without a progress token.
 
+Prompt cache: against the fake server, two calls with the same files send byte-identical system prompts and message prefixes.
+
+`--check`: passes against the fake server, fails with a clear message when the server is down.
+
 Static checks: `go vet`, `gofmt -l`, and `staticcheck` if available.
 
 ## 9. Phases and acceptance criteria
@@ -201,8 +230,9 @@ Static checks: `go vet`, `gofmt -l`, and `staticcheck` if available.
 | --- | --- | --- |
 | 1. Skeleton | `go.mod` with pinned SDK, `main.go`, config, `health` and `list_models` | Binary builds with `CGO_ENABLED=0`. Protocol test lists the tools. `health` reports a down server as `ok: false`. |
 | 2. Delegation | streaming client, SSE reader, `delegate_task`, `chat`, limits, error results | All unit tests in section 8 pass, including cancellation and idle timeout. |
-| 3. On the Geekom | install script, systemd user unit for `llama-server`, real model | `delegate_task` returns an answer from Qwen3.6 in Claude Code. Cancelling a call frees the `llama-server` slot within a few seconds (check `GET /slots` or the server log). Start time and RSS per bridge process are measured and written into this plan. |
-| 4. All clients and docs | `docs/mcp-server.md`, configs for the four clients and SSH | Each client lists the four tools and completes one `delegate_task`. Antigravity runs a call longer than 180 s with the raised timeout. Progress shows up in at least one client. |
+| 3. On the Geekom | install script, systemd user unit for `llama-server`, real model, `--check` | `--check` passes. `delegate_task` returns an answer from Qwen3.6 in Claude Code. Cancelling a call frees the `llama-server` slot within a few seconds (check `GET /slots` or the server log). A repeated call with the same files reuses the cached prefix (D8). Start time and RSS per bridge process are measured and written into this plan. `-np 2` and `-np 4` are compared with two and four parallel calls; keep 2 unless 4 gives more total tokens per second without making single calls much slower. |
+| 4. All clients and docs | `docs/mcp-server.md`, configs for the four clients and SSH, `docs/examples/CLAUDE.delegation.md` | Each client lists the four tools and completes one `delegate_task`. Antigravity runs a call longer than 180 s with the raised timeout. Progress shows up in at least one client. Claude Code subagents (Task tool) are tested: either they can call `delegate_task`, or the docs say they cannot and only the main session delegates. |
+| 5. Optional: sandboxed agent mode | a separate tool, for example `delegate_agent`, that lets the local model read files, edit them and run tests in a working directory, confined with bubblewrap (`pacman -S bubblewrap`) | Only after phases 1 to 4 are used for a while. Needs its own plan and security review. Off by default. The result is a diff for the calling agent to review, never applied changes. |
 
 ## 10. Definition of done for this PC
 
@@ -213,12 +243,28 @@ Static checks: `go vet`, `gofmt -l`, and `staticcheck` if available.
 - No new network listener: `ss -ltnp` shows only `llama-server` on `127.0.0.1:8080`.
 - Four open clients add less than about 60 MB of RAM in total for their bridges.
 
-## 11. Not verified yet
+## 11. Related projects
+
+No existing project was found that does all of this in Go with the official SDK. Several do parts of it, mostly in Node or Python. Ideas taken from them are marked above (D8, D9, delegation rules, phase 5).
+
+| Project | Language | What it does | Taken from it |
+| --- | --- | --- | --- |
+| `chrishorne74/mcp-local-llama` | Node | Task-specific tools (summarize, classify, ...) for a local llama.cpp server | Delegation rules in `CLAUDE.md` |
+| `fegone/claude-code-delegate-local` | Python | Agent loop with file and shell tools, batches, many backends | Shared system prompt for cache reuse, heartbeat progress, claim that Claude Code subagents do not get MCP servers |
+| `ComputerSaysNull/claude-delegate-local-mcp` | Python | One-shot and agentic delegation, shell confined with bubblewrap | `--doctor` style self-check, per-turn progress to avoid timeouts, bubblewrap for phase 5 |
+| `shreyashp77/Llama-Bridge` | Python | Cloud model plans, local llama.cpp model writes code | Confirms the planner and worker split |
+| `kbrisso/byte-vision-mcp` | Go | Text completion with local llama.cpp models over MCP | Shows Go works for this; details not checked |
+
+Claude Code subagents and MCP: one project says subagents started with Claude Code's Task tool do not get MCP servers. This is checked in phase 4, not assumed.
+
+## 12. Not verified yet
 
 - Exact Go SDK names in the pinned release (`AddTool`, `NotifyProgress`, `GetProgressToken`, `CommandTransport`).
 - Whether Cursor and Antigravity send progress tokens and show progress.
 - Whether `llama-server` stops a request quickly on disconnect during prompt processing, not only during generation.
 - The client config formats in the live clients (read from their docs on 2026-12-11).
 - Start time and memory of the Go binary (expected numbers in D2 are estimates).
+- The prompt cache gain from D8 on this machine.
+- Whether Claude Code subagents can call MCP tools.
 
 Sources for client configs: [Claude Code MCP](https://code.claude.com/docs/en/mcp), [Grok Build MCP servers](https://docs.x.ai/build/features/mcp-servers), [Cursor MCP](https://cursor.com/docs/context/mcp), [Antigravity MCP](https://antigravity.google/docs/mcp), [Go MCP SDK](https://github.com/modelcontextprotocol/go-sdk).
