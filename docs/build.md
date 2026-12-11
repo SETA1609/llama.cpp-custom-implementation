@@ -475,6 +475,8 @@ All other ops and types run on the CPU.
 
 ## Vulkan
 
+Fork note: a tuned profile for the Radeon 890M iGPU (Vulkan build, runtime flags, power level) and a plan for an optional Zig build are in [docs/plans/amd-890m-vulkan-and-zig-build.md](plans/amd-890m-vulkan-and-zig-build.md).
+
 ### For Windows Users:
 **w64devkit**
 
