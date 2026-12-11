@@ -186,6 +186,73 @@ Do not add `After=multi-user.target` to this unit: with `WantedBy=multi-user.tar
 
 Both are examples. They were not tested on the target machine.
 
+## 4b. System tweak: swap on zram
+
+zram is a compressed swap device in RAM. Pages that are swapped out are compressed (zstd usually gets 2:1 to 4:1 on desktop app memory) and stay in RAM instead of going to disk.
+
+What it does and does not do for this machine:
+
+- It does not make token generation faster. The model weights are not swapped: they come from the GGUF file (page cache, which the kernel drops and re-reads instead of swapping) or sit in Vulkan buffers. Q4 weights hardly compress anyway.
+- It keeps the model in RAM while other programs run. 22 GB of weights on 32 GB of RAM leaves little for Cursor, Antigravity, a browser and the agents. Without zram the kernel drops weight pages from the page cache or the OOM killer stops something. With zram, idle memory of the other programs is compressed first, so the model stays resident and speed stays stable.
+- It is a better fallback than disk swap, which stalls the whole system when it is used.
+- Cost: compression uses CPU time. This matters only when the system is short of memory, and most when `--n-cpu-moe` puts expert layers on the CPU.
+
+Setup on Omarchy. First check whether zram already exists:
+
+```bash
+zramctl
+swapon --show
+cat /sys/module/zswap/parameters/enabled
+```
+
+If there is no zram device:
+
+```bash
+sudo pacman -S --needed zram-generator
+```
+
+`/etc/systemd/zram-generator.conf`:
+
+```ini
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+swap-priority = 100
+```
+
+`/etc/sysctl.d/99-vm-zram-parameters.conf` (values from the Arch wiki zram page):
+
+```ini
+vm.swappiness = 180
+vm.watermark_boost_factor = 0
+vm.watermark_scale_factor = 125
+vm.page-cluster = 0
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl start systemd-zram-setup@zram0.service
+sudo sysctl --system
+zramctl
+```
+
+Notes:
+
+- `ram / 2` is a maximum, not a reservation. RAM is used only for pages that are actually swapped, after compression. `ram` is the RAM Linux sees, which is less than 32 GB with a 16 GB carve-out.
+- Turn off zswap when zram is used, so pages are not compressed twice: add `zswap.enabled=0` to the kernel command line (recent Omarchy installs boot with Limine, so check your bootloader config, for example `/boot/limine.conf`). Check the result in `/sys/module/zswap/parameters/enabled`.
+- `vm.swappiness = 180` makes the kernel prefer swapping idle program memory over dropping page cache. This is right for zram, but if zram is turned off later, remove the sysctl file too.
+- A disk swap partition or file, if present, gets a lower priority than zram so it is only used when zram is full.
+
+How to measure, on the target machine:
+
+1. Without zram: start `llama-server` with the defaults from section 3, open the usual programs (Cursor, Antigravity, browser), run `llama-bench` or a fixed server prompt, and note tokens per second and `free -h`.
+2. Same with zram. Also watch `zramctl` (DATA vs COMPR) and `grep -E 'pswp' /proc/vmstat` during the run.
+3. Keep zram if speed is equal or better under load and nothing is killed. If tokens per second drop while zram is busy, lower `vm.swappiness` (for example 100) before turning it off.
+
+Not tested on the target machine. Whether Omarchy enables zram or zswap by default is not checked here.
+
+`--mlock` keeps the model pages in RAM so they are never dropped. With a 16 GB carve-out and 22 GB of weights this can fail or squeeze everything else, so test it only after zram, and measure the same way.
+
 ## 5. Optional: speculative decoding for Qwen3.6-35B-A3B
 
 What this fork contains (checked in the source):

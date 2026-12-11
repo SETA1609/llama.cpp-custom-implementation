@@ -15,7 +15,6 @@ include = [
     "./tools/server/tests/**",
     "./scripts/snapdragon/qdc/**",
     "./tools/mtmd/tests/**",
-    "./tools/mcp-server/**",
 ]
 
 [overrides.rules]

@@ -1,0 +1,224 @@
+# Plan: llama-mcp-server in Go (stdio)
+
+Status: plan only. No code in this change. A first Python version was written and removed again in favour of this plan.
+
+Goal: a small MCP server that lets local coding agents (Claude Code, Grok Build, Cursor, Antigravity) hand self-contained coding tasks to the local `llama-server` on the Geekom and get the answer back as a tool result.
+
+The machine profile, build and `llama-server` flags are in [amd-890m-vulkan-and-zig-build.md](amd-890m-vulkan-and-zig-build.md). This plan only adds the MCP bridge on top.
+
+## 1. What already exists, and why a bridge is needed
+
+Checked in `tools/server/`:
+
+- `llama-server` is an MCP client (`--mcp-servers-config`, `--mcp-servers-json`, `tools/server/server-mcp.cpp`). It gives MCP tools to the local model. It does not expose the local model as an MCP server.
+- `llama-server` serves `POST /v1/messages` (Anthropic format). Claude Code can point `ANTHROPIC_BASE_URL` at it, but that replaces Claude with the local model. It does not let Claude delegate to it.
+
+So the agents need a separate MCP server that forwards a tool call to `POST /v1/chat/completions`.
+
+## 2. Target setup
+
+| Item | Value |
+| --- | --- |
+| Machine | Geekom A9 Max 2026, Ryzen AI 9 HX 470, Radeon 890M (gfx1150), 32 GB DDR5-5600 UMA, 16 GB iGPU carve-out |
+| OS | Omarchy (Arch based, Hyprland, systemd) |
+| Model | Qwen3.6-35B-A3B `UD-Q4_K_XL`, Vulkan build, `-ngl 99 --flash-attn on`, q8_0 KV |
+| llama-server | `127.0.0.1:8080`, `-np 2 --kv-unified -c 65536 --jinja` for delegation |
+| MCP clients | Claude Code, Grok Build, Cursor, Antigravity, all on the Geekom; any of them on another machine through SSH |
+
+## 3. Architecture decisions
+
+### D1. stdio only, no HTTP transport
+
+Every client above can start a local stdio MCP server. The client starts the bridge as a child process and talks over stdin and stdout.
+
+- No port, no token, no tunnel, no Host checks. The GPU is never reachable from the network.
+- The bridge exits with its client. No service to manage.
+- Another machine uses `ssh geekom llama-mcp-server` as the command. SSH carries stdio, so nothing new is exposed.
+
+Cloud-side callers (Anthropic API MCP connector, xAI remote MCP tools, claude.ai connectors) need a public HTTPS URL and are out of scope. If they are ever needed, that is a separate plan with its own security review.
+
+### D2. Go, not Python
+
+With stdio, every open client runs its own copy of the bridge. Four clients means four processes, so start time, memory and install friction matter more than in a single shared server.
+
+| | Python version (measured) | Go (expected, check in phase 3) |
+| --- | --- | --- |
+| Start time | 0.55 to 0.7 s to import | a few ms |
+| Memory per process | about 58 MB RSS | about 10 to 15 MB |
+| Install | venv or `uv`, Arch blocks system `pip` (PEP 668), about 62 MB of packages | one static file |
+| Dependencies | MCP SDK pulls Starlette, uvicorn, OpenTelemetry, unused on stdio | MCP SDK and the standard library |
+| Cancel | blocking `urllib` call in a thread, keeps running | request context closes the HTTP connection |
+
+Memory matters on this machine: RAM is shared with the iGPU, and the model weights (about 22 GB) already exceed the carve-out.
+
+GUI clients started from the Hyprland launcher may not see the shell `PATH`. One binary at a fixed absolute path avoids "command not found" problems.
+
+Cost: a third toolchain in the fork (C/C++, Python, Go). It builds outside CMake and does not touch upstream files.
+
+### D3. Official Go SDK
+
+Use `github.com/modelcontextprotocol/go-sdk` (package `mcp`), pinned to one release in `go.mod`. v1.7.0 supports protocol version 2026-07-28. It provides `mcp.NewServer`, typed tools with `mcp.AddTool` (schema generated from struct tags, input validated), `&mcp.StdioTransport{}`, progress through `ServerSession.NotifyProgress`, and context cancellation. Check the exact names against the pinned version when phase 1 starts. Do not use the unofficial `mark3labs/mcp-go`.
+
+### D4. Stream from llama-server, even though the MCP result is one message
+
+The bridge sends `stream: true` and `return_progress: true` to `/v1/chat/completions` and reads the SSE stream. It returns one complete tool result at the end. Streaming inside the bridge gives three things:
+
+- Progress: `prompt_progress` (`processed/total`) during prompt processing, then a token count during generation, forwarded as MCP progress notifications when the client sent a progress token.
+- An idle timeout (no chunk for N seconds) instead of one total read timeout. A long but healthy generation is not cut off.
+- Cancellation that works: when the client cancels, the request context is cancelled, the connection closes, and `llama-server` stops the generation (it checks `is_connection_closed`, `tools/server/server-http.cpp`). This frees the slot for the next task.
+
+### D5. Standard library HTTP client and SSE parser
+
+`net/http` and a small SSE line reader. No third-party HTTP or SSE library. `llama-server` only sends `data: {...}` lines and `data: [DONE]`.
+
+### D6. No tools that act
+
+The bridge has no shell, file or network tools. The local model only returns text. The calling agent reviews it and decides what to do. This keeps the bridge safe to give to any agent.
+
+### D7. Concurrency
+
+Each bridge process has its own semaphore (`LLAMA_MCP_MAX_CONCURRENCY`, default 2). With four clients open, up to 8 requests can be sent at once. `llama-server` queues anything beyond its `-np 2` slots, so this is safe. A global limit across processes is not needed now. Phase 4 can show queue state from `GET /slots` in progress messages if waiting is confusing.
+
+## 4. Repository layout
+
+All new, under one directory. No existing file is changed apart from doc links.
+
+```
+tools/mcp-server-go/
+    go.mod, go.sum             module, SDK pin, go directive
+    README.md                  short; links to docs/mcp-server.md
+    cmd/llama-mcp-server/
+        main.go                flags, env, logging to stderr, run stdio
+    internal/config/           Settings from env and flags, validation
+    internal/llama/            HTTP client, SSE reader, health, models
+    internal/prompt/           task prompt builder, default system prompt
+    internal/tools/            MCP tool definitions and handlers
+    internal/llama/fake/       fake llama-server for tests (httptest)
+docs/mcp-server.md             user guide (phase 4)
+scripts/amd-890m/install-mcp.sh  build and install the binary (phase 4)
+```
+
+## 5. Tools
+
+Same surface as the removed Python version, so client prompts do not change.
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `delegate_task` | `task` (required), `context`, `files` (list of `{path, content}`), `system_prompt`, `max_tokens`, `temperature`, `thinking` | `content`, `reasoning_content` (if any), `finish_reason`, `model`, `usage`, `timings`, `elapsed_s` |
+| `chat` | `messages` (list of `{role, content}`, roles `system`, `user`, `assistant`), same options | same as above |
+| `list_models` | none | proxy of `GET /v1/models` |
+| `health` | none | `ok`, `http_status`, body; `ok: false` instead of an error when the server is down |
+
+Details to keep:
+
+- `delegate_task` builds one user message: `## Task`, `## Context`, then one `## File: <path>` fenced block per file, with a default system prompt for a careful engineer that uses only the given context, says what is missing instead of guessing, and returns complete code in fenced blocks.
+- Server instructions (MCP `instructions`) tell the agent that the local model has no tools, files or internet, that every needed file must be in the call, and that the answer must be checked.
+- `thinking` sets `chat_template_kwargs.enable_thinking`. This fork merges per-request `chat_template_kwargs` (`tools/server/server-common.cpp`). Qwen3.x templates read it. `thinking: false` is much faster for short tasks on the 890M.
+- Errors (input too large, server down, HTTP error, idle timeout) return a tool result with `isError: true`, not a protocol error, so the agent can react.
+- Annotations: read-only, not destructive, closed world.
+
+New compared to the Python version:
+
+- Progress notifications (D4).
+- `LLAMA_MCP_MAX_OUTPUT_CHARS`: cut `content` and add a note when it is longer, so a long answer does not hit a client limit (Claude Code: `MAX_MCP_OUTPUT_TOKENS`, default 25,000 tokens).
+
+## 6. Configuration
+
+Environment variables, so every client can set them in its config. Main ones also as flags.
+
+| Variable | Default | Why this default |
+| --- | --- | --- |
+| `LLAMA_MCP_BASE_URL` | `http://127.0.0.1:8080` | `llama-server` on the same machine |
+| `LLAMA_MCP_MODEL` | empty | only needed in router mode |
+| `LLAMA_MCP_LLAMA_API_KEY` | empty | only if `llama-server --api-key` is used |
+| `LLAMA_MCP_MAX_CONCURRENCY` | `2` | matches `-np 2` |
+| `LLAMA_MCP_IDLE_TIMEOUT` | `120` s | no SSE chunk for this long means stuck |
+| `LLAMA_MCP_TOTAL_TIMEOUT` | `900` s | hard stop per call |
+| `LLAMA_MCP_MAX_INPUT_CHARS` | `200000` | about 50k tokens, fits one task in `-c 65536` with `--kv-unified` |
+| `LLAMA_MCP_DEFAULT_MAX_TOKENS` | `2048` | short answers by default; prompt processing dominates on the iGPU |
+| `LLAMA_MCP_MAX_TOKENS_CAP` | `16384` | upper limit an agent can ask for |
+| `LLAMA_MCP_MAX_OUTPUT_CHARS` | `80000` | stays under the Claude Code output limit |
+| `LLAMA_MCP_THINKING` | empty | default for `thinking` when the call does not set it; empty keeps the server default |
+| `LLAMA_MCP_LOG_LEVEL` | `info` | logs go to stderr only; stdout belongs to MCP |
+
+Client timeouts must be at least `LLAMA_MCP_TOTAL_TIMEOUT`, see section 8.
+
+## 7. What this PC needs
+
+### llama-server must be running before the agents call it
+
+The bridge does not start `llama-server`. Loading 22 GB of weights takes too long for a tool call, and four clients would start four servers. Run it as a systemd user service instead:
+
+- `~/.config/systemd/user/llama-server.service` runs `scripts/amd-890m/run-server.sh` with `MODEL=...` and the delegation flags `-c 65536 -np 2 --kv-unified`.
+- `systemctl --user enable --now llama-server`, plus `loginctl enable-linger $USER` if it must run without a login session.
+- `health` lets an agent check that it is up.
+
+The GPU power level and zram settings from the 890M plan apply here too.
+
+### Install on Omarchy
+
+```bash
+sudo pacman -S --needed go
+cd tools/mcp-server-go
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ~/.local/bin/llama-mcp-server ./cmd/llama-mcp-server
+```
+
+`scripts/amd-890m/install-mcp.sh` wraps this. Client configs use the absolute path `/home/<user>/.local/bin/llama-mcp-server`, because apps started from the Hyprland launcher may not have `~/.local/bin` on `PATH`.
+
+Arch's `go` package follows the latest Go release. `go.mod` sets the minimum `go` version, which is enough for one binary.
+
+### Client configs (phase 4 puts these in docs/mcp-server.md)
+
+| Client | Where | Timeout to raise |
+| --- | --- | --- |
+| Claude Code | `claude mcp add --transport stdio llama-local -- /home/<user>/.local/bin/llama-mcp-server` | `MCP_TOOL_TIMEOUT` (ms) or `"timeout"` in `.mcp.json` |
+| Grok Build | `grok mcp add llama-local -- <path>` or `[mcp_servers.llama-local]` in `~/.grok/config.toml`; also reads `.mcp.json` and `~/.claude.json` | `tool_timeout_sec` (default 6000 s, already enough) |
+| Cursor | `~/.cursor/mcp.json`, `"type": "stdio"` | none found in the docs |
+| Antigravity | `~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json` | `timeoutSeconds` (default 180 s per tool call, too short) |
+| Another machine | any of the above with `ssh -T -o BatchMode=yes geekom /home/<user>/.local/bin/llama-mcp-server` as the command | same as the client; needs SSH key login |
+
+Grok Build may pick up the Claude Code entry on its own. Check `grok mcp doctor` before adding it twice.
+
+## 8. Tests
+
+Unit tests (`go test ./...`, no model, no GPU):
+
+- Prompt builder output for task, context and files.
+- Config: env parsing, flag override, invalid values.
+- SSE reader: content and reasoning deltas, `prompt_progress`, final chunk with `usage` and `timings`, `[DONE]`, malformed lines.
+- Handlers against a fake `llama-server` (`httptest.Server`): request body (`max_tokens` capped, `chat_template_kwargs` only when set, `model` only when set, auth header), input size limit, output cut, HTTP error and unreachable server as `isError` results.
+- Concurrency: with limit 1, a second call waits.
+- Cancellation: cancel the tool context during generation and check that the fake server sees the connection close.
+- Idle timeout: the fake server stops sending, the call fails with a clear message.
+
+Protocol test: start the built binary as a subprocess and run `initialize`, `tools/list` and `tools/call` over stdio with the SDK's client (`mcp.CommandTransport`), with and without a progress token.
+
+Static checks: `go vet`, `gofmt -l`, and `staticcheck` if available.
+
+## 9. Phases and acceptance criteria
+
+| Phase | Work | Done when |
+| --- | --- | --- |
+| 1. Skeleton | `go.mod` with pinned SDK, `main.go`, config, `health` and `list_models` | Binary builds with `CGO_ENABLED=0`. Protocol test lists the tools. `health` reports a down server as `ok: false`. |
+| 2. Delegation | streaming client, SSE reader, `delegate_task`, `chat`, limits, error results | All unit tests in section 8 pass, including cancellation and idle timeout. |
+| 3. On the Geekom | install script, systemd user unit for `llama-server`, real model | `delegate_task` returns an answer from Qwen3.6 in Claude Code. Cancelling a call frees the `llama-server` slot within a few seconds (check `GET /slots` or the server log). Start time and RSS per bridge process are measured and written into this plan. |
+| 4. All clients and docs | `docs/mcp-server.md`, configs for the four clients and SSH | Each client lists the four tools and completes one `delegate_task`. Antigravity runs a call longer than 180 s with the raised timeout. Progress shows up in at least one client. |
+
+## 10. Definition of done for this PC
+
+- One `llama-server` runs as a user service with the 890M flags and two slots.
+- `llama-mcp-server` is one static binary at an absolute path, installed with one script.
+- Claude Code, Grok Build, Cursor and Antigravity each delegate a task and get the answer, at the same time if needed.
+- A cancelled task stops generating at once and does not block the next one.
+- No new network listener: `ss -ltnp` shows only `llama-server` on `127.0.0.1:8080`.
+- Four open clients add less than about 60 MB of RAM in total for their bridges.
+
+## 11. Not verified yet
+
+- Exact Go SDK names in the pinned release (`AddTool`, `NotifyProgress`, `GetProgressToken`, `CommandTransport`).
+- Whether Cursor and Antigravity send progress tokens and show progress.
+- Whether `llama-server` stops a request quickly on disconnect during prompt processing, not only during generation.
+- The client config formats in the live clients (read from their docs on 2026-12-11).
+- Start time and memory of the Go binary (expected numbers in D2 are estimates).
+
+Sources for client configs: [Claude Code MCP](https://code.claude.com/docs/en/mcp), [Grok Build MCP servers](https://docs.x.ai/build/features/mcp-servers), [Cursor MCP](https://cursor.com/docs/context/mcp), [Antigravity MCP](https://antigravity.google/docs/mcp), [Go MCP SDK](https://github.com/modelcontextprotocol/go-sdk).
