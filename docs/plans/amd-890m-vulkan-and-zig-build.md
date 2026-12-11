@@ -104,7 +104,7 @@ Flags checked against `common/arg.cpp` in this fork:
 The weights are larger than the 16 GB iGPU carve-out. What the code does about it:
 
 - For an integrated GPU, `ggml_backend_vk_get_device_memory()` adds up all memory heaps, not only the device-local one. So the carve-out plus the shared (GTT) heap count as available.
-- On UMA, `ggml_vk_create_buffer_device()` first asks for device-local and host-visible memory, then device-local, then host-visible. So an allocation that does not fit in the carve-out can fall back to shared system memory.
+- On UMA, `ggml_vk_create_buffer_device()` (`ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp`) first asks for device-local and host-visible memory, then device-local, then host-visible. So an allocation that does not fit in the carve-out can fall back to shared system memory.
 - `--fit on` (the default) lowers unset values such as context size if the model does not fit.
 
 I did not run this on the target machine, so treat "all 40 layers fit and run at full speed with `-ngl 99`" as a hypothesis to test. A reasonable test order:
@@ -138,7 +138,7 @@ I did not run this on the target machine, so treat "all 40 layers fit and run at
 
 The same flags are wrapped in `scripts/amd-890m/run-server.sh`, with environment overrides for the model path, context and MTP.
 
-A quantized V cache requires flash attention (`src/llama-context.cpp` raises an error otherwise), which is why the two flags go together. Check the load log on your build for the flash attention state and any fallback warning.
+A quantized V cache requires flash attention. In `src/llama-context.cpp`, `--flash-attn auto` is switched to on for a quantized V cache, and `--flash-attn off` gives an error. `--flash-attn on` is written out so the intent is explicit. Check the load log on your build for the flash attention state and any fallback warning.
 
 ## 4. System tweak: GPU power level
 
@@ -155,13 +155,13 @@ cat /sys/class/drm/card1/device/power_dpm_force_performance_level
 echo high | sudo tee /sys/class/drm/card1/device/power_dpm_force_performance_level
 ```
 
-The glob form `card*/device/...` from the request also works if only one card has this file. If another GPU or a virtual device matches, `tee` fails for it, so pick the card explicitly.
+A glob such as `/sys/class/drm/card*/device/power_dpm_force_performance_level` works if only the AMD card has this file. The card number can change between boots or kernels, so check it before you use a fixed path.
 
 - Valid values include `auto` (default), `low` and `high`. Use `auto` to undo it.
 - It is not persistent. It resets on reboot and often after suspend and resume.
 - Trade-off: higher idle power, more heat and more fan noise, a shorter battery life on a laptop (not a concern on a mini PC) and possibly higher sustained temperature under load. Gains are largest for short, bursty requests. Measure with and without it: tokens per second of `llama-bench` and package temperature.
 
-Example udev rule (`/etc/udev/rules.d/99-amd-igpu-perf.rules`). It matches by PCI vendor, so check that no discrete AMD GPU is installed:
+Example udev rule (`/etc/udev/rules.d/99-amd-igpu-perf.rules`). It matches every card that uses the `amdgpu` driver, so check that no discrete AMD GPU is installed:
 
 ```udev
 ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card[0-9]", DRIVERS=="amdgpu", ATTR{device/power_dpm_force_performance_level}="high"
@@ -172,15 +172,16 @@ Example systemd unit (`/etc/systemd/system/amd-igpu-perf-high.service`):
 ```ini
 [Unit]
 Description=Force AMD iGPU performance level to high
-After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'for f in /sys/class/drm/card[0-9]/device/power_dpm_force_performance_level; do echo high > "$f"; done'
+ExecStart=/bin/sh -c 'for f in /sys/class/drm/card[0-9]/device/power_dpm_force_performance_level; do [ -e "$f" ] && echo high > "$f"; done; true'
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+Do not add `After=multi-user.target` to this unit: with `WantedBy=multi-user.target` it makes an ordering cycle. Neither the udev rule nor the unit runs again after suspend and resume, so check the value after resume.
 
 Both are examples. They were not tested on the target machine.
 
@@ -216,6 +217,8 @@ Commands (to try, not measured):
 ./build/bin/llama-server -m target.gguf -md mtp-head.gguf --spec-type draft-mtp --spec-draft-n-max 2
 ```
 
+With `-hf`, if the repo ships an MTP sidecar and no `--spec-type` is given, `common/arg.cpp` picks `draft-mtp` on its own. Writing `--spec-type draft-mtp` keeps the command explicit.
+
 Try `--spec-draft-n-max` from 1 to 4 and keep the fastest. Compare against the same command without `--spec-type`, using `llama-bench` or the server's timing output.
 
 Fallbacks, if MTP is slower or does not fit:
@@ -230,7 +233,7 @@ Goal: `zig build` becomes an optional orchestration layer that builds the same t
 Constraints and decisions:
 
 - Additive only. All Zig files live under a new top-level `zbuild/` directory plus a root `build.zig` and `build.zig.zon`. No existing file is edited, except possibly one pointer line in docs. This keeps merges from upstream (which is CMake-based) conflict-free.
-- Pinned Zig: **0.17.1**, the newest stable release listed at `ziglang.org/download/index.json` when this plan was written (2026-11-02). The Zig build API changes between releases, so the pin goes in `build.zig.zon` (`minimum_zig_version`) and in a `.zigversion` file. Update it on purpose, not by accident.
+- Pinned Zig: **0.17.1** (released 2026-11-02), the newest stable release listed at `ziglang.org/download/index.json` on 2026-12-11. The Zig build API changes between releases, so the pin goes in `build.zig.zon` (`minimum_zig_version`) and in a `.zigversion` file. Update it on purpose, not by accident.
 - Zig is used as the build runner and as the C and C++ compiler front end (`zig cc`, `zig c++`). It does not replace the project's C and C++ sources.
 - No new third-party dependency in phase 2 to 4. `vendor/` stays as it is.
 - The Vulkan "target" for gfx1150: Vulkan shaders compile to SPIR-V, which is not tied to one GPU generation. The GPU chosen at run time is whatever the loader reports. So `-Dgpu-target=gfx1150` does not change shader code generation. It selects a named profile: default runtime flags, the device check in the smoke test, and documentation. A real per-GPU code path (like HIP) does not exist for Vulkan in this code base. Do not promise one.
@@ -239,10 +242,10 @@ Constraints and decisions:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `-Doptimize` | `ReleaseFast` | Standard Zig optimize mode (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`) |
+| `-Doptimize` | `ReleaseFast` | Standard Zig optimize mode (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`). Zig's own default is `Debug`, so set the preferred mode in `build.zig`. |
 | `-Dvulkan` | `true` | Build `ggml-vulkan` and the shader pipeline |
 | `-Dgpu-target` | `gfx1150` | Profile name for the Radeon 890M. Other values are accepted but only change the profile. |
-| `-Dcpu` | `znver5` | Zig CPU model. Gives AVX-512 for the CPU backend. Use `native` on other machines. |
+| `-Dcpu` | `znver5` | Standard Zig target option (from `standardTargetOptions`, next to `-Dtarget`), not a custom one. The `znver5` default is set through the default target query. Gives AVX-512 for the CPU backend. Use `native` on other machines. |
 | `-Dbackend-dl` | `false` | Same idea as `GGML_BACKEND_DL` |
 | `-Dcpu-only` | `false` | Build without Vulkan, for CI machines with no Vulkan SDK |
 | `-Dglslc` | auto-detect | Path to `glslc` |
@@ -328,7 +331,7 @@ CMake remains the supported and tested path in every phase. The Zig path is expe
 | 2. Skeleton | Root `build.zig`, `build.zig.zon`, `.zigversion`, `zbuild/options.zig`, `ggml_base.zig`, `ggml_cpu.zig` (x86_64 only, CPU only). | With the pinned Zig, `zig build --help` lists the options. `zig build -Dvulkan=false` builds `ggml-base` and `ggml-cpu`. A small C test links against them and passes. CMake output unchanged. |
 | 3. Vulkan | `vulkan_probe`, `vulkan_shaders_gen`, `vulkan_shaders`, `ggml_vulkan`, `ggml.zig`, `smoke.zig`. | `zig build` with `-Dvulkan=true` produces the same set of 170 shader outputs as CMake. A smoke run lists the Radeon 890M and runs one op. Incremental rebuild after editing one `.comp` file rebuilds only that shader. |
 | 4. llama, common, tools | `llama.zig`, `common.zig`, `tools_server.zig`, `tools_cli.zig`, a starting subset of `tests.zig`. | `llama-server` and `llama-cli` build and start on the 890M. The same model, prompt and seed give the same greedy output as the CMake build. |
-| 5. Parity CI | A CI job that builds both ways and compares. | Same exported symbols per library, same `--list-devices` output, `llama-bench` within an agreed margin (for example 3 percent), greedy outputs equal, test subset passes. The job fails on drift, for example a new source file added to CMake but missing in Zig. |
+| 5. Parity CI | A CI job that builds both ways and compares. | Same exported C API symbols (`ggml_*`, `gguf_*`, `llama_*`) per library (C++ symbols differ between libc++ and libstdc++), same `--list-devices` output, `llama-bench` within an agreed margin (for example 3 percent), greedy outputs equal, test subset passes. The job fails on drift, for example a new source file added to CMake but missing in Zig. |
 | 6. Decision | Review of the cost of keeping two build systems. | A written decision: deprecate CMake in this fork, or keep both. Because upstream merges are CMake-based, keeping both is the default unless the drift cost is low. |
 
 ### Risks and how to limit them

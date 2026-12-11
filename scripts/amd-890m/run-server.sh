@@ -6,7 +6,7 @@
 #
 # Environment overrides:
 #   MODEL     path to the GGUF file (required)
-#   BIN       llama-server binary (default: ./build/bin/llama-server)
+#   BIN       llama-server binary (default: <repo>/build/bin/llama-server)
 #   CTX       context size (default: 32768)
 #   NGL       layers to offload (default: 99)
 #   KV_TYPE   KV cache type for K and V (default: q8_0)
@@ -18,7 +18,17 @@
 set -euo pipefail
 
 : "${MODEL:?set MODEL to the path of a .gguf file}"
-BIN="${BIN:-./build/bin/llama-server}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+BIN="${BIN:-$ROOT/build/bin/llama-server}"
+
+if [[ ! -x "$BIN" ]]; then
+    echo "error: $BIN not found or not executable, build first or set BIN" >&2
+    exit 1
+fi
+if [[ ! -f "$MODEL" ]]; then
+    echo "error: model file $MODEL not found" >&2
+    exit 1
+fi
 CTX="${CTX:-32768}"
 NGL="${NGL:-99}"
 KV_TYPE="${KV_TYPE:-q8_0}"
