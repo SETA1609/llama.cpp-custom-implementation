@@ -476,7 +476,7 @@ All other ops and types run on the CPU.
 ## Vulkan
 
 Fork note: a tuned profile for the Radeon 890M iGPU (Vulkan build, runtime flags, power level) and a plan for an optional Zig build are in [docs/plans/amd-890m-vulkan-and-zig-build.md](plans/amd-890m-vulkan-and-zig-build.md).
-To let frontier models (Claude, Grok) delegate tasks to that local server over MCP, see [docs/mcp-server.md](mcp-server.md).
+To let local coding agents (Claude Code, Grok Build, Cursor, Antigravity) delegate tasks to that local server over MCP (stdio), see [docs/mcp-server.md](mcp-server.md).
 
 ### For Windows Users:
 **w64devkit**
