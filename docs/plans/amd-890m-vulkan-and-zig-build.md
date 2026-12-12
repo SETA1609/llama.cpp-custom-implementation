@@ -218,7 +218,18 @@ WantedBy=multi-user.target
 
 Do not add `After=multi-user.target` to this unit: with `WantedBy=multi-user.target` it makes an ordering cycle. Neither the udev rule nor the unit runs again after suspend and resume, so check the value after resume.
 
-Both are examples. They were not tested on the target machine.
+Both are examples. The udev rule and the unit were not tested. `scripts/amd-890m/sysfs-perf.sh show|high|auto` finds the AMD card by vendor ID and sets the level.
+
+Measured result (2026-12-12, kernel 7.3.6-17-omarchy, `-lm none`, same `bench.sh` command, two runs each):
+
+| Test | `auto` | `high` |
+| --- | --- | --- |
+| pp512, depth 0 (t/s) | 664 to 688 | 571 to 628 |
+| tg128, depth 0 (t/s) | 25.6 to 25.8 | 23.4 to 23.5 |
+| pp512, q8_0 KV, depth 16384 (t/s) | 538 | 535 |
+| tg128, q8_0 KV, depth 16384 (t/s) | 24.0 | 24.1 |
+
+Decision: keep `auto`. `high` gave no gain and generation at depth 0 was about 8 percent slower, with GPU edge 53 C and CPU Tctl 65 C during the runs. Caveat: the `auto` and `high` runs were taken hours apart, so desktop load may differ. Do not install the udev rule or the unit unless a later test on a newer kernel or Mesa shows a gain.
 
 ## 4b. System tweak: swap on zram
 
@@ -283,7 +294,15 @@ How to measure, on the target machine:
 2. Same with zram. Also watch `zramctl` (DATA vs COMPR) and `grep -E 'pswp' /proc/vmstat` during the run.
 3. Keep zram if speed is equal or better under load and nothing is killed. If tokens per second drop while zram is busy, lower `vm.swappiness` (for example 100) before turning it off.
 
-Not tested on the target machine. Whether Omarchy enables zram or zswap by default is not checked here.
+Finding (2026-12-12): Omarchy already sets this up on purpose, so the setup steps above are not needed and should not be applied as written.
+
+- `/usr/lib/systemd/zram-generator.conf.d/90-omarchy.conf`: `zram-size = min(ram / 2, 8192)`, `compression-algorithm = lzo-rle`, `swap-priority = 100`, `options = discard=pages`. The comments in that file say the 8 GiB cap and `lzo-rle` are chosen because browser and local AI model buffers compress only about 1.6 to 1.9:1, and a larger zram can pin memory and stall the desktop. A disk swapfile at priority 0 takes the overflow.
+- `/etc/sysctl.d/99-omarchy-sysctl.conf`: `vm.swappiness=1`, `vm.page-cluster=0`, `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=125`. With swappiness 1 the kernel drops clean file cache (such as model files) before swapping desktop memory. The `vm.swappiness = 180` in the example above would reverse that choice.
+- zswap is already off (`zswap.enabled=0` on the kernel command line).
+
+Measured side effect: with the 22 GB model loaded and the desktop open, `free -h` showed under 1 GiB available and zram held about 730 MiB. The system kept running and benchmarks were stable.
+
+Decision: leave zram and the sysctl values as Omarchy sets them. Only revisit if the system stalls or the OOM killer acts while the model runs. Then test one change at a time (for example `zstd` for a better ratio) and measure with `bench.sh` under the usual desktop load.
 
 Test `-lm none` (section 3, step 4) together with zram: without mmap the weights are not page cache, so the "kernel drops weight pages" case above does not apply. `-lm mlock` (or `-lm mmap+mlock`) keeps the model pages in RAM so they are never swapped or compressed. With a 16 GB carve-out and 22 GB of weights this can fail or squeeze everything else, so test it only after zram, and measure the same way.
 
