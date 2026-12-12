@@ -132,6 +132,22 @@ I did not run this on the target machine, so treat "all 40 layers fit and run at
 3. If memory is still short, keep some experts on the CPU: `--n-cpu-moe 10`, raise N until it loads. On UMA both sides read the same RAM, so the gain is only from fitting, not from locality.
 4. Test loading without mmap. This fork has no `--no-mmap` or `--mlock` flags; it uses `-lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>` in `common/arg.cpp` and `llama-bench` (default `auto`, which means mmap). Compare `-lm mmap` with `-lm none`. Strix Halo testers recommend turning mmap off on these unified-memory APUs. Without mmap the weights are read once into memory instead of being mapped from the file, which changes how the page cache and zram (section 4b) behave. Compare load time, tokens per second and `free -h`.
 
+### Measured baseline (2026-12-12)
+
+First measurements on a Geekom A9 Max 2026 (Ryzen AI 9 HX 470, Radeon 890M, 32 GB DDR5-5600 UMA, 16 GB iGPU carve-out), model `Qwen3.6-35B-A3B-UD-Q4_K_XL` from Unsloth. Kernel 7.3.6-17-omarchy, fork commit `d8d7080a6`, CMake Vulkan build, GPU power level `auto`, `scripts/amd-890m/bench.sh` (`-ngl 99 -fa on -p 512 -n 128`). Results are appended to `~/models/bench-results.tsv`.
+
+| Test | pp512 (t/s) | tg128 (t/s) |
+| --- | --- | --- |
+| `-lm mmap`, depth 0 | 671 | 25.7 |
+| `-lm none`, depth 0 | 681 | 25.6 |
+| `-lm none`, depth 4096 | 642 | 24.9 |
+| `-lm none`, q8_0 KV, depth 16384 | 538 | 24.0 |
+
+- The model (22.36 GB) loads with `-ngl 99` and the default 16 GB carve-out. The memory logger showed 20.3 GiB of device buffers and about 0.5 GiB of host buffers. The server answered a chat request at about 24 t/s generation.
+- `-lm mmap` and `-lm none` are within noise of each other for speed. Not yet compared: load time and `free -h` behavior.
+- Memory is tight. With the server running, `free -h` showed under 1 GiB available and zram held 730 MiB. Close other programs before benchmarking, and expect swapping with a browser and editors open.
+- `llama-bench` with the default f16 KV cache at depth 16384 crashed once (`radv/amdgpu: Not enough memory for command submission`, then `vk::DeviceLostError`). The same depth with `-ctk q8_0 -ctv q8_0` ran fine. Cause not confirmed (not re-run with f16). Keep q8_0 KV, as in the server defaults.
+
 ### Ready-to-copy commands
 
 `llama-server`:
