@@ -52,7 +52,6 @@
 | `scripts/amd-890m/bench.sh` | `llama-bench` matrix, writes a results line with kernel version | 3 |
 | `scripts/amd-890m/sysfs-perf.sh` | read, set and undo `power_dpm_force_performance_level` | 2 |
 | `containers/Containerfile` | multi-stage build and runtime image | 4 |
-| `containers/.containerignore` | keeps `build/`, `.git` out of the context except what the build needs | 4 |
 | `scripts/amd-890m/container.sh` | `build`, `run`, `check`, `shell` through podman or docker | 5 |
 | `build.zig`, `build.zig.zon`, `.zigversion`, `zbuild/*.zig` | Zig build, one file per node of the DAG | 6 to 9 |
 | `tools/mcp-server-go/` | Go MCP bridge | 10 to 11 |
@@ -129,7 +128,7 @@ Expected: a `Vulkan0` line naming the Radeon 890M.
 ### Task 4: Containerfile
 
 **Files:**
-- Create: `containers/Containerfile`, `containers/.containerignore`
+- Create: `containers/Containerfile` (the root `.dockerignore` already excludes `build*/` and `models/*`, and podman reads it, so no extra ignore file)
 
 **Interfaces:**
 - Produces image targets: `toolchain` (build tools only), `build-cmake` (CMake Vulkan build), `server` (runtime with `llama-server`), `dev` (toolchain plus Zig and Go, used from Task 6). Build argument `ZIG_VERSION` default `0.17.1`.
@@ -138,10 +137,11 @@ Design decisions:
 
 - Base `docker.io/library/archlinux:latest`. It matches the host Mesa and `glslc` versions, so a result in the container means the same as on the host. The existing `.devops/vulkan.Dockerfile` (Ubuntu 26.04) stays untouched and is the reference for the runtime layers.
 - Zig is downloaded as the pinned tarball from `ziglang.org/download`, verified against the sha256 in the download index, not taken from pacman (Arch may be on another version).
-- Layer order keeps the cache useful: packages, then `ggml/src/ggml-vulkan/vulkan-shaders` build inputs, then the rest of the source.
+- Cache: the CMake build runs with a cache mount (`RUN --mount=type=cache,target=/app/build`), so a source edit rebuilds only what changed. Layer caching alone cannot do this, because `COPY . .` comes before the build. Binaries are copied to `/app/out` inside the same `RUN`.
 - The web UI stage from `.devops/vulkan.Dockerfile` (node build of `ui/apps/chat`) is copied as is, because the server needs `ui/apps/chat/dist`.
 - Runtime stage installs only `vulkan-radeon`, `vulkan-icd-loader`, `libgomp`, `curl`, copies binaries and `.so` files, `HEALTHCHECK` on `/health`, `ENV LLAMA_ARG_HOST=0.0.0.0`.
-- Native flags cannot be used inside a generic image: the container build passes `-DGGML_NATIVE=OFF -DGGML_AVX512=ON -DGGML_AVX512_VBMI=ON -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON` (Zen 5 only image, name the tag `-znver5`). Check the exact option names with `cmake -LH` in Task 1 before writing them.
+- Native flags cannot be used inside a generic image: the container build passes `-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_AVX512=ON -DGGML_AVX512_VBMI=ON -DGGML_AVX512_VNNI=ON -DGGML_AVX512_BF16=ON` (Zen 5 set, tag the image `-znver5`). Option names checked with `cmake -LH` on the host build.
+- Podman builds OCI images by default and ignores `HEALTHCHECK`, so build with `--format docker`.
 
 - [ ] **Step 1: Write the `toolchain` and `build-cmake` stages.** Verify: `podman build -f containers/Containerfile --target build-cmake -t llama-build:cmake .` ends with exit 0.
 - [ ] **Step 2: Write the `server` stage.** Verify: `podman build --target server -t llama-server:vulkan .` and `podman images` shows it under 3 GB.
@@ -153,7 +153,12 @@ podman run --rm --device /dev/dri llama-server:vulkan --list-devices
 
 Expected: `Vulkan0` is the Radeon 890M, not `llvmpipe`. Also run it once without `--device /dev/dri` and confirm it does not list the Radeon (this is the Review Focus case).
 - [ ] **Step 4: Verify the cache.** Touch one `.cpp` file under `src/`, rebuild, and confirm the shader layer shows `CACHED` in the output.
-- [ ] **Step 5: Commit** (ask first).
+- [x] **Step 5: Result (2026-12-12).** Done and verified:
+  - `build-cmake` full build 3m14s to 3m47s (host: 2m37s). Image `llama-server:vulkan-znver5` is 843 MB.
+  - `--device /dev/dri` lists `Vulkan0: AMD Radeon 890M Graphics (RADV STRIX1)`. Without it the device list is empty (no silent CPU fallback).
+  - One-line edit of `src/llama-vocab.cpp` rebuilt in 14 s (65 Ninja steps, no shader recompiled).
+  - `dev` target: `zig version` 0.17.1 (sha256 checked), Go 1.27.5, `glslc` 2026.4.
+- [ ] **Step 6: Commit** (ask first).
 
 ### Task 5: container.sh (podman first, docker fallback)
 
