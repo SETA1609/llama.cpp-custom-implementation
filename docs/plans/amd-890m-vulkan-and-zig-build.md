@@ -132,6 +132,22 @@ I did not run this on the target machine, so treat "all 40 layers fit and run at
 3. If memory is still short, keep some experts on the CPU: `--n-cpu-moe 10`, raise N until it loads. On UMA both sides read the same RAM, so the gain is only from fitting, not from locality.
 4. Test loading without mmap. This fork has no `--no-mmap` or `--mlock` flags; it uses `-lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>` in `common/arg.cpp` and `llama-bench` (default `auto`, which means mmap). Compare `-lm mmap` with `-lm none`. Strix Halo testers recommend turning mmap off on these unified-memory APUs. Without mmap the weights are read once into memory instead of being mapped from the file, which changes how the page cache and zram (section 4b) behave. Compare load time, tokens per second and `free -h`.
 
+### Measured baseline (2026-12-12)
+
+First measurements on a Geekom A9 Max 2026 (Ryzen AI 9 HX 470, Radeon 890M, 32 GB DDR5-5600 UMA, 16 GB iGPU carve-out), model `Qwen3.6-35B-A3B-UD-Q4_K_XL` from Unsloth. Kernel 7.3.6-17-omarchy, fork commit `d8d7080a6`, CMake Vulkan build, GPU power level `auto`, `scripts/amd-890m/bench.sh` (`-ngl 99 -fa on -p 512 -n 128`). Results are appended to `~/models/bench-results.tsv`.
+
+| Test | pp512 (t/s) | tg128 (t/s) |
+| --- | --- | --- |
+| `-lm mmap`, depth 0 | 671 | 25.7 |
+| `-lm none`, depth 0 | 681 | 25.6 |
+| `-lm none`, depth 4096 | 642 | 24.9 |
+| `-lm none`, q8_0 KV, depth 16384 | 538 | 24.0 |
+
+- The model (22.36 GB) loads with `-ngl 99` and the default 16 GB carve-out. The memory logger showed 20.3 GiB of device buffers and about 0.5 GiB of host buffers. The server answered a chat request at about 24 t/s generation.
+- `-lm mmap` and `-lm none` are within noise of each other for speed. Not yet compared: load time and `free -h` behavior.
+- Memory is tight. With the server running, `free -h` showed under 1 GiB available and zram held 730 MiB. Close other programs before benchmarking, and expect swapping with a browser and editors open.
+- `llama-bench` with the default f16 KV cache at depth 16384 crashed once (`radv/amdgpu: Not enough memory for command submission`, then `vk::DeviceLostError`). The same depth with `-ctk q8_0 -ctv q8_0` ran fine. Cause not confirmed (not re-run with f16). Keep q8_0 KV, as in the server defaults.
+
 ### Ready-to-copy commands
 
 `llama-server`:
@@ -202,7 +218,18 @@ WantedBy=multi-user.target
 
 Do not add `After=multi-user.target` to this unit: with `WantedBy=multi-user.target` it makes an ordering cycle. Neither the udev rule nor the unit runs again after suspend and resume, so check the value after resume.
 
-Both are examples. They were not tested on the target machine.
+Both are examples. The udev rule and the unit were not tested. `scripts/amd-890m/sysfs-perf.sh show|high|auto` finds the AMD card by vendor ID and sets the level.
+
+Measured result (2026-12-12, kernel 7.3.6-17-omarchy, `-lm none`, same `bench.sh` command, two runs each):
+
+| Test | `auto` | `high` |
+| --- | --- | --- |
+| pp512, depth 0 (t/s) | 664 to 688 | 571 to 628 |
+| tg128, depth 0 (t/s) | 25.6 to 25.8 | 23.4 to 23.5 |
+| pp512, q8_0 KV, depth 16384 (t/s) | 538 | 535 |
+| tg128, q8_0 KV, depth 16384 (t/s) | 24.0 | 24.1 |
+
+Decision: keep `auto`. `high` gave no gain and generation at depth 0 was about 8 percent slower, with GPU edge 53 C and CPU Tctl 65 C during the runs. Caveat: the `auto` and `high` runs were taken hours apart, so desktop load may differ. Do not install the udev rule or the unit unless a later test on a newer kernel or Mesa shows a gain.
 
 ## 4b. System tweak: swap on zram
 
@@ -267,7 +294,15 @@ How to measure, on the target machine:
 2. Same with zram. Also watch `zramctl` (DATA vs COMPR) and `grep -E 'pswp' /proc/vmstat` during the run.
 3. Keep zram if speed is equal or better under load and nothing is killed. If tokens per second drop while zram is busy, lower `vm.swappiness` (for example 100) before turning it off.
 
-Not tested on the target machine. Whether Omarchy enables zram or zswap by default is not checked here.
+Finding (2026-12-12): Omarchy already sets this up on purpose, so the setup steps above are not needed and should not be applied as written.
+
+- `/usr/lib/systemd/zram-generator.conf.d/90-omarchy.conf`: `zram-size = min(ram / 2, 8192)`, `compression-algorithm = lzo-rle`, `swap-priority = 100`, `options = discard=pages`. The comments in that file say the 8 GiB cap and `lzo-rle` are chosen because browser and local AI model buffers compress only about 1.6 to 1.9:1, and a larger zram can pin memory and stall the desktop. A disk swapfile at priority 0 takes the overflow.
+- `/etc/sysctl.d/99-omarchy-sysctl.conf`: `vm.swappiness=1`, `vm.page-cluster=0`, `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=125`. With swappiness 1 the kernel drops clean file cache (such as model files) before swapping desktop memory. The `vm.swappiness = 180` in the example above would reverse that choice.
+- zswap is already off (`zswap.enabled=0` on the kernel command line).
+
+Measured side effect: with the 22 GB model loaded and the desktop open, `free -h` showed under 1 GiB available and zram held about 730 MiB. The system kept running and benchmarks were stable.
+
+Decision: leave zram and the sysctl values as Omarchy sets them. Only revisit if the system stalls or the OOM killer acts while the model runs. Then test one change at a time (for example `zstd` for a better ratio) and measure with `bench.sh` under the usual desktop load.
 
 Test `-lm none` (section 3, step 4) together with zram: without mmap the weights are not page cache, so the "kernel drops weight pages" case above does not apply. `-lm mlock` (or `-lm mmap+mlock`) keeps the model pages in RAM so they are never swapped or compressed. With a 16 GB carve-out and 22 GB of weights this can fail or squeeze everything else, so test it only after zram, and measure the same way.
 
