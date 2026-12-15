@@ -17,6 +17,7 @@
 - Vulkan only (RADV). No `amdvlk`, no ROCm build.
 - Flags: `-ngl 99 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 -c 32768 --jinja`.
 - MCP bridge is stdio only, no network listener beyond `llama-server` on `127.0.0.1:8080`.
+- MCP bridge lists exactly two tools, `search` and `execute`. `search` needs a pattern of at least 3 letters, an empty query returns only an example. `execute` runs a plan of bridge commands, never shell commands.
 - Repo text rules from `AGENTS.md`: ASCII only (no emdash, no arrows), commit trailer `Assisted-by:`, ask before every `git commit` or `git push`.
 - Container: rootless podman is the default. Docker works too but this user is not in the `docker` group.
 - Record every measurement next to the kernel version (`uname -r`).
@@ -252,10 +253,10 @@ Each task is its own pull request-sized change, and the acceptance criteria come
 - Create: everything under `tools/mcp-server-go/` as listed in section 4 of the Go plan.
 
 **Interfaces:**
-- Produces: tools `delegate_task`, `chat`, `list_models`, `health` with the schemas of section 5 of the Go plan; `config.Load() (Settings, error)`; `llama.Client.Stream(ctx, req) (Result, error)`.
+- Produces: MCP tools `search` and `execute` (section 5 of the Go plan) over a command registry with the commands `delegate_task`, `chat`, `list_models`, `health`; `registry.Search(query string, max int) string`; `registry.Validate(step Step) error`; `config.Load() (Settings, error)`; `llama.Client.Stream(ctx, req) (Result, error)`.
 
 - [ ] **Step 1:** `sudo pacman -S --needed go`. Verify: `go version`.
-- [ ] **Step 2:** Follow phase 1 and phase 2 of section 9 of the Go plan task by task, with the test list of section 8 written first (fake `llama-server` in `internal/llama/fake/`). Verify: `go test ./... && go vet ./... && gofmt -l .` is clean.
+- [ ] **Step 2:** Follow phase 1 and phase 2 of section 9 of the Go plan task by task, with the test list of section 8 (including the `search`, `execute` and token budget tests) written first (fake `llama-server` in `internal/llama/fake/`). Verify: `go test ./... && go vet ./... && gofmt -l .` is clean.
 - [ ] **Step 3:** Verify the build: `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ~/.local/bin/llama-mcp-server ./cmd/llama-mcp-server`.
 - [ ] **Step 4: Commit** (ask first).
 
@@ -265,9 +266,9 @@ Each task is its own pull request-sized change, and the acceptance criteria come
 - Create: `scripts/amd-890m/install-mcp.sh`, `docs/mcp-server.md`, `docs/examples/CLAUDE.delegation.md`
 
 - [ ] **Step 1:** Install script wraps the build command above. Verify: `~/.local/bin/llama-mcp-server --check` passes against the running server (host or container, same port).
-- [ ] **Step 2:** Add the server to Claude Code with an absolute path. Verify: `delegate_task` returns an answer; cancelling a call frees the slot (`curl 127.0.0.1:8080/slots`).
+- [ ] **Step 2:** Add the server to Claude Code with an absolute path. Verify: an `execute` plan with a `delegate_task` step returns an answer; cancelling a call frees the slot (`curl 127.0.0.1:8080/slots`).
 - [ ] **Step 3:** Measure start time and RSS of the bridge and write them into the Go plan. Compare `-np 2` and `-np 4`.
-- [ ] **Step 4:** Repeat for Grok Build, Cursor and Antigravity (raise its timeout above 180 s). Verify: each lists four tools and completes one call.
+- [ ] **Step 4:** Repeat for Grok Build, Cursor and Antigravity (raise its timeout above 180 s). Verify: each lists two tools (`search`, `execute`) and completes one `execute` plan.
 - [ ] **Step 5: Commit** (ask first).
 
 ### Task 12: llama-server as a user service
